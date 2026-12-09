@@ -34,6 +34,7 @@ test('PDF → строгая схема → предварительный пр�
   const file = '%PDF-1.7\nsynthetic statement fixture\n%%EOF';
   const row = {
     date: '2026-12-01',
+    time: '09:15',
     amount: '-100.01',
     currency: 'AMD',
     description: 'Shop',

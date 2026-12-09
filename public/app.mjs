@@ -1,4 +1,9 @@
-import { accessLedger } from './storage.mjs';
+import {
+  accessLedger,
+  profiles,
+  createProfile,
+  profileId,
+} from './storage.mjs';
 import {
   categories,
   currencies,
@@ -6,6 +11,11 @@ import {
   formatAmount,
   parseAmount,
   saveOperation,
+  addSchedule,
+  nextDate,
+  isDue,
+  readBackup,
+  linkTransfer,
   summarize,
   makeId,
   matchStatement,
@@ -39,11 +49,15 @@ const dateToday = () =>
     .slice(0, 10);
 const pages = {
   overview: 'Обзор',
+  profiles: 'Профили',
+  schedules: 'Регулярные операции',
   journal: 'Журнал',
   accounts: 'Счета',
   import: 'Импорт выписки',
 };
 const filter = { from: '', to: '', bank: '', account: '' };
+let profileList = [],
+  profileSubmit;
 let state,
   page = 'overview',
   draft,
@@ -75,14 +89,18 @@ function filterRows() {
         (!filter.from || t.date >= filter.from) &&
         (!filter.to || t.date <= filter.to),
     )
-    .sort((a, b) => b.date.localeCompare(a.date));
+    .sort(
+      (a, b) =>
+        b.date.localeCompare(a.date) ||
+        (b.time || '').localeCompare(a.time || ''),
+    );
 }
 function rowsHTML(rows) {
   return (
     rows
       .map(
         (t) =>
-          `<button class="line tx" data-edit="${esc(t.id)}"><span><b>${esc(t.description)}</b><small>${esc(t.date)} · ${esc(categories[t.category])} · ${esc(accountLabel(accountById(t.accountId)))}</small></span><strong class="${BigInt(t.cents) > 0n ? 'positive' : ''}">${formatAmount(t.cents, accountById(t.accountId).currency)}</strong></button>`,
+          `<button class="line tx" data-edit="${esc(t.id)}"><span><b>${esc(t.description)}</b><small>${esc(t.date)} ${esc(t.time)} · ${esc(categories[t.category])} · ${esc(accountLabel(accountById(t.accountId)))}</small></span><strong class="${BigInt(t.cents) > 0n ? 'positive' : ''}">${formatAmount(t.cents, accountById(t.accountId).currency)}</strong></button>`,
       )
       .join('') || empty('За выбранный период операций пока нет.')
   );
@@ -98,12 +116,14 @@ function overview(rows) {
         const cards = [
           ['Доходы', totals.income],
           ['Расходы', totals.expenses],
-          ['Изменение', totals.movement],
+          ['Поступило', totals.incoming],
+          ['Списано', totals.outgoing],
+          ['Итого', totals.movement],
         ];
         const spending = [...totals.spending].sort((a, b) =>
           a[1] === b[1] ? 0 : a[1] > b[1] ? -1 : 1,
         );
-        return `<section class="card"><h2>${c}</h2><div class="grid">${cards.map(([label, value]) => `<div class="metric"><small>${label}</small><strong>${formatAmount(value, c)}</strong></div>`).join('')}</div>${spending.length ? '<h3 class="currency">Расходы по категориям</h3>' + spending.map(([key, value]) => `<div class="line"><span>${esc(categories[key])}</span><b>${formatAmount(value, c)}</b></div><div class="bar"><progress value="${(value * 100n) / totals.expenses}" max="100"></progress></div>`).join('') : ''}</section>`;
+        return `<section class="card"><h2>${c}</h2><div class="grid">${cards.map(([label, value]) => `<div class="metric"><small>${label}</small><strong>${value > 0n && ['Итого', 'Поступило'].includes(label) ? '+' : ''}${formatAmount(value, c)}</strong></div>`).join('')}</div>${spending.length ? '<h3 class="currency">Расходы по категориям</h3>' + spending.map(([key, value]) => `<div class="line"><span>${esc(categories[key])}</span><b>${formatAmount(value, c)}</b></div><div class="bar"><progress value="${(value * 100n) / totals.expenses}" max="100"></progress></div>`).join('') : ''}</section>`;
       })
       .join('') +
     `<section class="card"><div class="line"><h2>Последние операции</h2><button data-page="journal">Все операции</button></div>${rowsHTML(rows.slice(0, 5))}</section>`
@@ -120,7 +140,7 @@ function accountView() {
               .filter((a) => a.bankId === b.id)
               .map(
                 (a) =>
-                  `<div class="line"><span>${esc(a.name)} · ${a.currency}</span><strong>${formatAmount(summarize(state.transactions.filter((t) => t.accountId === a.id)).movement, a.currency)}</strong></div>`,
+                  `<div class="line"><span><button data-opening="${esc(a.id)}">${esc(a.name)} · ${a.currency}</button></span><strong>${formatAmount(BigInt(a.opening || 0) + summarize(state.transactions.filter((t) => t.accountId === a.id)).movement, a.currency)}</strong></div>`,
               )
               .join('') || empty('Добавьте первый счёт в этом банке.')
           }</section>`,
@@ -129,6 +149,8 @@ function accountView() {
   );
 }
 function render() {
+  $('#active-profile').textContent =
+    profileList.find((p) => p.id === profileId)?.name || 'Личный';
   $('#title').textContent = pages[page];
   document
     .querySelectorAll('nav button')
@@ -159,6 +181,10 @@ function render() {
         [['', 'Все счета'], ...accounts(state.accounts.filter(byBank))],
         filter.account,
       );
+    $('#filters').insertAdjacentHTML(
+      'beforeend',
+      '<div class="actions"><button data-period="day">Сегодня</button><button data-period="week">Неделя</button><button data-period="month">Месяц</button><button data-period="all">Всё время</button></div>',
+    );
     if (filter.from && filter.to && filter.from > filter.to) {
       $('#content').innerHTML = empty(
         'Начало периода должно быть раньше его окончания.',
@@ -169,15 +195,22 @@ function render() {
     $('#content').innerHTML =
       page === 'overview'
         ? overview(rows)
-        : `<section class="card"><h2>Операции · ${rows.length}</h2>${rowsHTML(rows)}</section>`;
+        : `<section class="card"><div class="line"><h2>Операции · ${rows.length}</h2><button data-action="link">Связать перевод</button></div>${rowsHTML(rows)}</section>`;
   } else
     $('#content').innerHTML =
-      page === 'accounts' ? accountView() : importView();
+      page === 'accounts'
+        ? accountView()
+        : page === 'profiles'
+          ? profileView()
+          : page === 'schedules'
+            ? scheduleView()
+            : importView();
 }
 function openEditor(title, fields, save) {
   $('#dialog-title').textContent = title;
   $('#fields').innerHTML = fields;
   $('#error').textContent = '';
+  profileSubmit = null;
   editorSave = save;
   $('#dialog').showModal();
 }
@@ -196,7 +229,8 @@ function namedForm(kind) {
           'currency',
           'Валюта',
           currencies.map((c) => [c, c]),
-        ));
+        ) +
+        input('opening', 'Начальный остаток', '0'));
   openEditor(isBank ? 'Новый банк' : 'Новый счёт', fields, (s, d) => {
     const name = d.name.trim();
     if (!name) throw Error('Введите название.');
@@ -212,11 +246,17 @@ function namedForm(kind) {
     collection.push(
       isBank
         ? { id: makeId(), name }
-        : { id: makeId(), bankId: d.bank, name, currency: d.currency },
+        : {
+            id: makeId(),
+            bankId: d.bank,
+            name,
+            currency: d.currency,
+            opening: openingValue(d.opening),
+          },
     );
   });
 }
-function operation(t) {
+function operation(t, rule) {
   const linked =
     t?.pair &&
     state.transactions.find((x) => x.pair === t.pair && x.id !== t.id);
@@ -237,7 +277,14 @@ function operation(t) {
   const fields =
     select('kind', 'Тип операции', kinds, initial) +
     select('account', 'Счёт', accounts(), source?.accountId || filter.account) +
-    input('date', 'Дата', source?.date || dateToday(), 'date', 'required') +
+    input(
+      'date',
+      'Дата',
+      rule?.next || source?.date || dateToday(),
+      'date',
+      'required',
+    ) +
+    input('time', 'Время', source ? source.time || '' : nowMinute(), 'time') +
     input(
       'amount',
       'Сумма',
@@ -250,6 +297,10 @@ function operation(t) {
       'inputmode="decimal" required',
     ) +
     '<div id="pair-fields">' +
+    (dest
+      ? input('targetDate', 'Дата зачисления', dest.date, 'date', 'required') +
+        input('targetTime', 'Время зачисления', dest.time || '', 'time')
+      : '') +
     select('target', 'Куда', accounts(), dest?.accountId) +
     input(
       'received',
@@ -277,11 +328,18 @@ function operation(t) {
   const rev = state.revision;
   openEditor(
     t ? 'Редактировать операцию' : 'Новая операция',
-    fields,
+    fields + (!t && !rule ? scheduleFields() : ''),
     (s, d) => {
       if (t && s.revision !== rev)
         throw Error('Журнал изменился. Откройте операцию заново.');
-      saveOperation(s, d, source, dest);
+      if (rule) {
+        const current = s.schedules.find((r) => r.id === rule.id);
+        if (!current || current.next !== rule.next)
+          throw Error('Эта дата уже обработана.');
+        saveOperation(s, d);
+        current.next = nextDate(current);
+      } else if (!t && d.unit) addSchedule(s, d);
+      else saveOperation(s, d, source, dest);
     },
   );
   const f = $('#editor').elements;
@@ -298,6 +356,26 @@ function operation(t) {
     f.target.value =
       state.accounts.find((a) => a.id !== f.account.value)?.id ||
       f.account.value;
+  if (rule) {
+    for (const key of [
+      'kind',
+      'account',
+      'amount',
+      'received',
+      'time',
+      'description',
+      'target',
+      'category',
+    ])
+      if (f[key] && rule.form[key] != null) f[key].value = rule.form[key];
+  }
+  if (f.unit) {
+    const toggle = () => {
+      $('#repeat-options').hidden = !f.unit.value;
+    };
+    f.unit.onchange = toggle;
+    toggle();
+  }
   f.kind.onchange = f.account.onchange = f.target.onchange = sync;
   sync();
 }
@@ -316,7 +394,7 @@ function importView() {
   return `<section class="card"><h2>Проверка операций</h2><p>${esc(accountLabel(accountById(draft.accountId)))} · ${draft.rows.length} строк</p>${draft.warnings.map((w) => `<p class="source">${esc(w)}</p>`).join('')}${draft.rows
     .map(
       (r, i) =>
-        `<div class="review" data-row="${i}"><label class="check"><input type="checkbox" name="selected" ${r.selected ? 'checked' : ''}><span class="match-status">${labels[r.status]}</span> · строка ${i + 1}</label>${r.issue ? `<p class="source">${esc(r.issue)}</p>` : ''}<div class="rowform">${input('date', 'Дата', r.date, 'date')}${input('amount', 'Сумма со знаком', r.amount)}${select(
+        `<div class="review" data-row="${i}"><label class="check"><input type="checkbox" name="selected" ${r.selected ? 'checked' : ''}><span class="match-status">${labels[r.status]}</span> · строка ${i + 1}</label>${r.issue ? `<p class="source">${esc(r.issue)}</p>` : ''}<div class="rowform">${input('date', 'Дата', r.date, 'date')}${input('time', 'Время', r.time, 'time')}${input('amount', 'Сумма со знаком', r.amount)}${select(
           'currency',
           'Валюта',
           Array.from(new Set([r.currency, ...currencies])).map((c) => [
@@ -406,7 +484,9 @@ document.addEventListener('change', (e) => {
   const edited = e.target.closest('[data-row]');
   if (
     !edited ||
-    !['currency', 'date', 'description', 'amount'].includes(e.target.name)
+    !['currency', 'date', 'time', 'description', 'amount'].includes(
+      e.target.name,
+    )
   )
     return;
   const statuses = matchStatement(
@@ -434,7 +514,9 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('button');
   if (!b || !state) return;
   try {
+    if (await extraAction(b)) return;
     if (b.dataset.page) {
+      if (b.dataset.page === 'profiles') profileList = await profiles();
       page = b.dataset.page;
       message('');
       render();
@@ -451,7 +533,10 @@ document.addEventListener('click', async (e) => {
     if (b.dataset.action === 'confirm') {
       if (b.disabled) return;
       b.disabled = true;
-      const submitted = { ...draft, rows: draft.rows.map(row => ({ ...row })) };
+      const submitted = {
+        ...draft,
+        rows: draft.rows.map((row) => ({ ...row })),
+      };
       const saved = submitted.rows.filter((r) => r.selected).length;
       state = await accessLedger((s) => {
         if (s.revision !== submitted.revision)
@@ -485,6 +570,10 @@ document.addEventListener('submit', async (e) => {
       submit.disabled = true;
       try {
         const data = Object.fromEntries(new FormData(e.target));
+        if (profileSubmit) {
+          await profileSubmit(data);
+          return;
+        }
         const save = editorSave;
         state = await accessLedger((s) => save(s, data));
       } finally {
@@ -514,8 +603,189 @@ window.addEventListener('focus', () => {
   if (state && !draft && !processing && !$('#dialog').open && page !== 'import')
     refresh();
 });
+profileList = await profiles();
 await refresh();
+setInterval(() => {
+  if (
+    !document.hidden &&
+    !draft &&
+    !processing &&
+    !$('#dialog').open &&
+    state?.schedules?.some((r) => isDue(r, localNow())) &&
+    ['schedules', 'overview', 'journal', 'accounts'].includes(page)
+  )
+    refresh();
+}, 60000);
 if ('serviceWorker' in navigator)
   navigator.serviceWorker
     .register('/sw.js')
     .catch(() => message('Офлайн-режим недоступен в этом браузере.'));
+
+function nowMinute() {
+  return new Date().toTimeString().slice(0, 5);
+}
+function localNow() {
+  return dateToday() + ' ' + nowMinute();
+}
+function openingValue(value) {
+  const cents = parseAmount(value);
+  if (cents === null)
+    throw Error('Введите начальный остаток с точностью до сотых.');
+  return String(cents);
+}
+function scheduleFields() {
+  return (
+    select('unit', 'Повторение', [
+      ['', 'Однократно'],
+      ['day', 'По дням'],
+      ['week', 'По неделям'],
+      ['month', 'По месяцам'],
+    ]) +
+    '<div id="repeat-options">' +
+    input(
+      'step',
+      'Интервал (от даты первой операции)',
+      '1',
+      'number',
+      'min="1" max="365"',
+    ) +
+    select('mode', 'При наступлении даты', [
+      ['auto', 'Записать автоматически'],
+      ['confirm', 'Запросить подтверждение'],
+    ]) +
+    '</div>'
+  );
+}
+function scheduleView() {
+  const units = { day: 'дн.', week: 'нед.', month: 'мес.' };
+  return (
+    '<section class="card"><div class="line"><h2>Расписание</h2><button data-action="schedule">Добавить</button></div>' +
+    (state.schedules
+      .map(
+        (r) =>
+          `<div class="line"><span><b>${esc(r.form.description || categories[r.form.category])}</b><br>${esc(r.form.amount)} ${esc(accountById(r.form.account).currency)} · каждые ${r.step} ${units[r.unit]}<br><small>Следующая дата · ${esc(r.next)} ${esc(r.form.time)} · ${r.mode === 'auto' ? 'автоматически' : 'с подтверждением'}</small></span><div>${r.mode === 'confirm' && isDue(r, localNow()) ? '<button data-approve="' + esc(r.id) + '">Проверить</button>' : ''}<button data-stop="${esc(r.id)}">Остановить</button></div></div>`,
+      )
+      .join('') || empty('Регулярных операций пока нет.')) +
+    '</section>'
+  );
+}
+function profileView() {
+  return (
+    '<section class="card"><h2>Профили на устройстве</h2>' +
+    profileList
+      .map(
+        (p) =>
+          `<div class="line"><strong>${esc(p.name)}</strong>${p.id === profileId ? 'Текущий профиль' : '<button data-profile="' + esc(p.id) + '">Открыть</button>'}</div>`,
+      )
+      .join('') +
+    '<div class="actions"><button data-action="profile">Новый профиль</button><button data-action="backup">Скачать копию текущего профиля</button></div><label>Восстановить из копии<input id="restore-file" type="file" accept=".json,application/json"></label></section>'
+  );
+}
+function switchProfile(id) {
+  localStorage.setItem('finance-tracker-profile', id);
+  location.assign('/?profile=' + encodeURIComponent(id));
+}
+function newProfileDialog(name = '', restored) {
+  openEditor(
+    restored ? 'Восстановить в новый профиль' : 'Новый профиль',
+    (restored
+      ? `<p>Счетов: ${restored.accounts.length} · операций: ${restored.transactions.length} · расписаний: ${restored.schedules.length}</p>`
+      : '') +
+      input('name', 'Имя профиля', name, 'text', 'maxlength="80" required'),
+    null,
+  );
+  profileSubmit = async (data) =>
+    switchProfile(await createProfile(data.name, restored));
+}
+document.addEventListener('change', async (e) => {
+  if (e.target.id !== 'restore-file') return;
+  try {
+    const file = e.target.files[0];
+    if (!file) return;
+    const backup = JSON.parse(await file.text());
+    const restored = readBackup(backup);
+    newProfileDialog(backup.name.slice(0, 70) + ' (копия)', restored);
+  } catch (error) {
+    message(error.message);
+  }
+  e.target.value = '';
+});
+function linkDialog() {
+  const available = state.transactions.filter((t) => !t.pair);
+  const choices = (sign) =>
+    available
+      .filter((t) => BigInt(t.cents) * sign > 0n)
+      .map((t) => {
+        const a = accountById(t.accountId);
+        return [
+          t.id,
+          [t.date, t.time, accountLabel(a), amountInput(t.cents), t.description]
+            .filter(Boolean)
+            .join(' · '),
+        ];
+      });
+  const debit = choices(-1n),
+    credit = choices(1n);
+  if (!debit.length || !credit.length)
+    throw Error('Для связи нужны списание и зачисление.');
+  openEditor(
+    'Связать две операции',
+    select('debit', 'Списание', debit) + select('credit', 'Зачисление', credit),
+    (s, d) => linkTransfer(s, d.debit, d.credit),
+  );
+}
+async function extraAction(b) {
+  const action = b.dataset.action;
+  if (b.dataset.period) {
+    const period = b.dataset.period;
+    const start = new Date(dateToday() + 'T12:00:00Z');
+    if (period === 'week')
+      start.setUTCDate(start.getUTCDate() - ((start.getUTCDay() + 6) % 7));
+    if (period === 'month') start.setUTCDate(1);
+    filter.from = period === 'all' ? '' : start.toISOString().slice(0, 10);
+    filter.to = period === 'all' ? '' : dateToday();
+    render();
+  } else if (b.dataset.profile) switchProfile(b.dataset.profile);
+  else if (action === 'profile') newProfileDialog();
+  else if (action === 'link') linkDialog();
+  else if (action === 'schedule') {
+    operation();
+    const unit = $('#editor').elements.unit;
+    unit.value = 'month';
+    unit.onchange();
+  } else if (action === 'backup') {
+    const ledger = await accessLedger();
+    const name = profileList.find((p) => p.id === profileId).name;
+    const blob = new Blob(
+      [JSON.stringify({ format: 'finance-tracker', version: 1, name, ledger })],
+      { type: 'application/json' },
+    );
+    const anchor = document.createElement('a');
+    anchor.href = URL.createObjectURL(blob);
+    anchor.download = 'finance-tracker-' + name + '-' + dateToday() + '.json';
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(anchor.href), 10000);
+  } else if (b.dataset.opening) {
+    const a = accountById(b.dataset.opening);
+    openEditor(
+      'Начальный остаток · ' + accountLabel(a),
+      input('opening', 'Сумма', amountInput(a.opening || 0)),
+      (s, d) => {
+        s.accounts.find((x) => x.id === a.id).opening = openingValue(d.opening);
+      },
+    );
+  } else if (b.dataset.approve)
+    operation(
+      null,
+      state.schedules.find((r) => r.id === b.dataset.approve),
+    );
+  else if (b.dataset.stop) {
+    if (confirm('Остановить будущие повторения?')) {
+      state = await accessLedger((s) => {
+        s.schedules = s.schedules.filter((r) => r.id !== b.dataset.stop);
+      });
+      render();
+    }
+  } else return false;
+  return true;
+}

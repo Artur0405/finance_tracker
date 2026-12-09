@@ -15,6 +15,7 @@ export const categories = {
 
 export function newLedger() {
   return {
+    schedules: [],
     banks: [],
     accounts: currencies.map((currency) => ({
       id: 'cash-' + currency,
@@ -66,8 +67,15 @@ export function validDate(date) {
   return Number.isFinite(+parsed) && parsed.toISOString().slice(0, 10) === date;
 }
 
-export function validateTransaction({ date, amount, description, category }) {
+export function validateTransaction({
+  date,
+  time = '',
+  amount,
+  description,
+  category,
+}) {
   const cents = parseAmount(amount);
+  if (time && !validTime(time)) throw Error('Укажите время в формате ЧЧ:ММ.');
   if (!validDate(date)) throw new Error('Укажите действительную дату.');
   if (!cents) throw new Error('Укажите ненулевую сумму с точностью до сотых.');
   if (!description?.trim() || description.trim().length > 240) {
@@ -77,6 +85,7 @@ export function validateTransaction({ date, amount, description, category }) {
     throw new Error('Выберите категорию.');
   return {
     date,
+    time: time || '',
     cents: String(cents),
     description: description.trim(),
     category,
@@ -86,11 +95,15 @@ export function validateTransaction({ date, amount, description, category }) {
 export function summarize(transactions) {
   let income = 0n;
   let expenses = 0n;
-  let movement = 0n;
+  let movement = 0n,
+    incoming = 0n,
+    outgoing = 0n;
   const spending = new Map();
   for (const transaction of transactions) {
     const cents = BigInt(transaction.cents);
     movement += cents;
+    if (cents > 0n) incoming += cents;
+    else outgoing += cents;
     if (transaction.category === 'transfer') continue;
     if (cents > 0n) {
       income += cents;
@@ -102,12 +115,13 @@ export function summarize(transactions) {
       );
     }
   }
-  return { income, expenses, movement, spending };
+  return { income, expenses, movement, spending, incoming, outgoing };
 }
 
 export function transactionFingerprint(row) {
   return JSON.stringify([
     row.date,
+    ...(row.time ? [row.time] : []),
     row.cents,
     row.description.normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' '),
   ]);
@@ -153,6 +167,7 @@ export function matchStatement(transactions, account, rows) {
       (t) =>
         !used.has(t.id) &&
         eligible(t) &&
+        (!t.time || !row.time || t.time === row.time) &&
         t.date === row.date &&
         t.cents === String(cents),
     );
@@ -211,6 +226,7 @@ export function saveOperation(s, d, source, dest) {
   const description = d.description.trim() || categories[category];
   const entry = validateTransaction({
     date: d.date,
+    time: d.time,
     amount: amountInput(d.kind === 'income' ? amount : -amount),
     category,
     description,
@@ -233,6 +249,9 @@ export function saveOperation(s, d, source, dest) {
     updates.push({
       ...dest,
       ...entry,
+      date: d.targetDate || d.date,
+      time: d.targetTime ?? entry.time,
+      description: dest?.description ?? entry.description,
       id: dest?.id || makeId(),
       accountId: d.target,
       cents: String(received),
@@ -240,8 +259,157 @@ export function saveOperation(s, d, source, dest) {
     });
   }
   for (const update of updates) {
-    const i = s.transactions.findIndex((x) => x.id === update.id);
+    const i =
+      source || dest ? s.transactions.findIndex((x) => x.id === update.id) : -1;
     if (i < 0) s.transactions.push(update);
     else s.transactions[i] = update;
   }
+}
+
+export function validTime(time) {
+  return typeof time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+}
+
+export function linkTransfer(state, debitId, creditId) {
+  const debit = state.transactions.find((t) => t.id === debitId);
+  const credit = state.transactions.find((t) => t.id === creditId);
+  if (
+    !debit ||
+    !credit ||
+    debit.pair ||
+    credit.pair ||
+    BigInt(debit.cents) >= 0n ||
+    BigInt(credit.cents) <= 0n ||
+    debit.accountId === credit.accountId
+  )
+    throw Error('Выберите свободные списание и зачисление с разных счетов.');
+  const currency = (id) => state.accounts.find((a) => a.id === id).currency;
+  if (
+    currency(debit.accountId) === currency(credit.accountId) &&
+    -BigInt(debit.cents) !== BigInt(credit.cents)
+  )
+    throw Error('Для одной валюты суммы перевода должны совпадать.');
+  debit.pair = credit.pair = makeId();
+  debit.category = credit.category = 'transfer';
+}
+
+export function nextDate(rule) {
+  const date = new Date(rule.next + 'T12:00:00Z');
+  const step = rule.step;
+  if (rule.unit === 'month') {
+    date.setUTCDate(1);
+    date.setUTCMonth(date.getUTCMonth() + step + 1, 0);
+    date.setUTCDate(
+      Math.min(date.getUTCDate(), Number(rule.form.date.slice(-2))),
+    );
+  } else
+    date.setUTCDate(date.getUTCDate() + step * (rule.unit === 'week' ? 7 : 1));
+  return date.getUTCFullYear() > 9999 ? null : date.toISOString().slice(0, 10);
+}
+export function addSchedule(state, form) {
+  if (
+    !['day', 'week', 'month'].includes(form.unit) ||
+    !['auto', 'confirm'].includes(form.mode) ||
+    !Number.isInteger(Number(form.step)) ||
+    Number(form.step) < 1 ||
+    Number(form.step) > 365
+  )
+    throw Error('Введите интервал от 1 до 365.');
+  saveOperation({ ...state, transactions: [] }, form);
+  state.schedules.push({
+    id: makeId(),
+    form,
+    unit: form.unit,
+    step: Number(form.step),
+    mode: form.mode,
+    next: form.date,
+  });
+}
+export function isDue(rule, now) {
+  return !!rule.next && rule.next + ' ' + (rule.form.time || '00:00') <= now;
+}
+export function runDue(state, now) {
+  let changed = false;
+  for (const rule of state.schedules ?? []) {
+    while (rule.mode === 'auto' && isDue(rule, now)) {
+      saveOperation(state, { ...rule.form, date: rule.next });
+      rule.next = nextDate(rule);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export function readBackup(file) {
+  const fail = () => {
+    throw Error('Файл содержит неполные или несовместимые данные профиля.');
+  };
+  if (
+    file?.format !== 'finance-tracker' ||
+    file.version !== 1 ||
+    typeof file.name !== 'string'
+  )
+    fail();
+  const s = file.ledger;
+  const integer = (v) => typeof v === 'string' && /^-?\d{1,18}$/.test(v);
+  const text = (v) => typeof v === 'string' && v.length > 0;
+  for (const key of ['banks', 'accounts', 'transactions', 'schedules']) {
+    if (!Array.isArray(s?.[key])) fail();
+    const ids = new Set();
+    for (const x of s[key]) {
+      if (!x || !text(x.id) || ids.has(x.id)) fail();
+      ids.add(x.id);
+    }
+  }
+  const account = (id) => s.accounts.some((a) => a.id === id);
+  if (!s.accounts.length || s.banks.some((b) => !text(b.name))) fail();
+  for (const a of s.accounts) {
+    if (
+      !text(a.name) ||
+      !currencies.includes(a.currency) ||
+      !integer(a.opening ?? '0') ||
+      (a.bankId !== null && !s.banks.some((b) => b.id === a.bankId))
+    )
+      fail();
+  }
+  const pairs = new Map();
+  for (const t of s.transactions) {
+    if (!integer(t.cents) || !account(t.accountId)) fail();
+    validateTransaction({ ...t, amount: amountInput(t.cents) });
+    if (t.pair) {
+      if (!text(t.pair)) fail();
+      if (!pairs.has(t.pair)) pairs.set(t.pair, []);
+      pairs.get(t.pair).push(t);
+    }
+  }
+  for (const entries of pairs.values()) {
+    if (
+      entries.length !== 2 ||
+      entries[0].accountId === entries[1].accountId ||
+      BigInt(entries[0].cents) * BigInt(entries[1].cents) >= 0n ||
+      entries.some((t) => t.category !== 'transfer')
+    )
+      fail();
+  }
+  if (
+    !Array.isArray(s.imports) ||
+    s.imports.some((i) => !i || !account(i.accountId) || !text(i.hash))
+  )
+    fail();
+  for (const r of s.schedules) {
+    if (
+      (r.next !== null && !validDate(r.next)) ||
+      !r.form ||
+      !account(r.form.account) ||
+      !['income', 'expense', 'pair'].includes(r.form.kind) ||
+      (r.form.kind === 'pair' && !account(r.form.target)) ||
+      !Number.isInteger(r.step)
+    )
+      fail();
+    addSchedule(
+      { ...s, schedules: [] },
+      { ...r.form, unit: r.unit, step: r.step, mode: r.mode },
+    );
+  }
+  return { ...s, revision: 0 };
 }

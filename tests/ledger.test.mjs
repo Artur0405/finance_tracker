@@ -158,3 +158,17 @@ test('ручной перевод AMD → USD и правка обеих сто�
   assert.throws(() => saveOperation(s, { ...form, received: '0' }));
   assert.equal(s.transactions.length, 2);
 });
+
+test('время различает покупки, старые строки без времени требуют проверки', () => {
+  const s = newLedger();
+  confirm(s, 'first', [{ ...coffee, time: '12:05' }]);
+  assert.deepEqual(
+    matchStatement(s.transactions, account, [
+      { ...coffee, time: '13:05' },
+      coffee,
+      { ...coffee, time: '12:05' },
+    ]),
+    ['new', 'review', 'duplicate'],
+  );
+  assert.throws(() => validateTransaction({ ...coffee, time: '24:01' }));
+});

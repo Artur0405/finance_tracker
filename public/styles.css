@@ -350,3 +350,25 @@ a:focus-visible {
 [hidden] {
   display: none !important;
 }
+#active-profile {
+  margin-top: 18px;
+  background: #335449;
+  color: white;
+  border: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+#active-profile + nav {
+  margin-top: 18px;
+}
+@media (max-width: 760px) {
+  aside nav {
+    flex-wrap: wrap;
+  }
+  #active-profile {
+    margin-top: 8px;
+  }
+  #active-profile + nav {
+    margin-top: 8px;
+  }
+}

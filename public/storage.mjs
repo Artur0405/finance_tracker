@@ -1,4 +1,4 @@
-import { newLedger } from './ledger.mjs';
+import { makeId, newLedger, runDue } from './ledger.mjs';
 
 const db = new Promise((resolve, reject) => {
   const open = indexedDB.open('finance-tracker', 1);
@@ -7,36 +7,71 @@ const db = new Promise((resolve, reject) => {
   open.onerror = () => reject(open.error);
 });
 
-// IndexedDB serializes concurrent writers, including those in other tabs.
-export async function accessLedger(change) {
+const personal = { id: 'state', name: 'Личный' };
+export const profileId =
+  new URLSearchParams(location.search).get('profile') ||
+  localStorage.getItem('finance-tracker-profile') ||
+  personal.id;
+
+async function record(key, write, action) {
   const database = await db;
   return new Promise((resolve, reject) => {
-    const tx = database.transaction(
-      'ledger',
-      change ? 'readwrite' : 'readonly',
-    );
+    const tx = database.transaction('ledger', write ? 'readwrite' : 'readonly');
     const store = tx.objectStore('ledger');
-    const request = store.get('state');
-    let state, failure;
-    request.onsuccess = () => {
-      state = request.result ?? newLedger();
-      if (!change) return;
+    const req = store.get(key);
+    let result, failure;
+    req.onsuccess = () => {
       try {
-        change(state);
-        state.revision = (state.revision ?? 0) + 1;
-        store.put(state, 'state');
+        result = action(req.result, store);
       } catch (error) {
         failure = error;
         tx.abort();
       }
     };
-    tx.oncomplete = () => resolve(state);
-    tx.onabort = () =>
-      reject(
-        failure ||
-          tx.error ||
-          Error('Не удалось сохранить данные на устройстве.'),
-      );
-    tx.onerror = () => reject(tx.error || request.error);
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(failure || tx.error);
+  });
+}
+
+export function profiles() {
+  return record('profiles', false, (list) => list || [personal]);
+}
+export function createProfile(name, ledger = newLedger()) {
+  name = name.trim();
+  if (!name || name.length > 80)
+    throw Error('Введите имя профиля до 80 символов.');
+  return record('profiles', true, (list = [personal], store) => {
+    if (list.some((p) => p.name.toLowerCase() === name.toLowerCase()))
+      throw Error('Такое имя уже используется.');
+    const id = 'profile-' + makeId();
+    store.put([...list, { id, name }], 'profiles');
+    store.put(ledger, id);
+    return id;
+  });
+}
+export function accessLedger(change) {
+  return record(profileId, true, (state, store) => {
+    if (
+      profileId !== 'state' &&
+      (!/^profile-[a-f0-9]{32}$/.test(profileId) || !state)
+    )
+      throw Error('Профиль не найден.');
+    state ??= newLedger();
+    state.schedules ??= [];
+    const now = new Date();
+    const local = new Date(+now - now.getTimezoneOffset() * 60000)
+      .toISOString()
+      .slice(0, 16)
+      .replace('T', ' ');
+    const due = runDue(state, local);
+    if (change) {
+      change(state);
+      runDue(state, local);
+    }
+    if (due || change) {
+      state.revision = (state.revision || 0) + 1;
+      store.put(state, profileId);
+    }
+    return state;
   });
 }
