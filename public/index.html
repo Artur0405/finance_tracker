@@ -13,7 +13,29 @@
     <link rel="stylesheet" href="/styles.css" />
     <title>Finance Tracker</title>
   </head>
-  <body>
+  <body class="locked">
+    <section id="login" class="card">
+      <img src="/icon-192.png" width="44" height="44" alt="" />
+      <h1>Finance Tracker</h1>
+      <button type="button" class="primary" id="sign-in">
+        Войти с Passkey
+      </button>
+      <details id="setup">
+        <summary>Первый вход или восстановление</summary>
+        <form id="enroll">
+          <label
+            >Одноразовый код<input
+              name="code"
+              required
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+          /></label>
+          <button>Создать Passkey</button>
+        </form>
+      </details>
+      <p id="login-info" role="status">Проверяем сессию…</p>
+    </section>
     <aside>
       <div class="brand">
         <img src="/icon-192.png" alt="" width="38" height="38" />Finance Tracker
@@ -47,6 +69,6 @@
         <button class="primary">Сохранить</button>
       </form>
     </dialog>
-    <script type="module" src="/app.mjs"></script>
+    <script type="module" src="/entry.mjs"></script>
   </body>
 </html>

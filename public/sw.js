@@ -1,9 +1,12 @@
-const cacheName = 'finance-tracker-shell-v2';
+const cacheName = 'finance-tracker-shell-v3';
 const shell = [
   '/',
   '/index.html',
   '/styles.css',
   '/app.mjs',
+  '/entry.mjs',
+  '/passkey/client.js',
+  '/passkey/utils.js',
   '/storage.mjs',
   '/ledger.mjs',
   '/icon.png',

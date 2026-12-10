@@ -1,6 +1,7 @@
+import { AuthError, createAuth, openStore } from './auth.mjs';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +17,9 @@ const files = new Map([
   ['/', 'text/html; charset=utf-8'],
   ['/index.html', 'text/html; charset=utf-8'],
   ['/styles.css', 'text/css; charset=utf-8'],
+  ['/entry.mjs', 'text/javascript; charset=utf-8'],
+  ['/passkey/client.js', 'text/javascript; charset=utf-8'],
+  ['/passkey/utils.js', 'text/javascript; charset=utf-8'],
   ['/app.mjs', 'text/javascript; charset=utf-8'],
   ['/ledger.mjs', 'text/javascript; charset=utf-8'],
   ['/sw.js', 'text/javascript; charset=utf-8'],
@@ -241,14 +245,13 @@ async function analyze(request, config) {
 export function createLedgerServer({
   apiKey = process.env.OPENAI_API_KEY,
   model = process.env.OPENAI_MODEL || 'gpt-5-mini',
-  password = process.env.LEDGER_PASSWORD,
+  auth = createAuth(
+    openStore(),
+    process.env.LEDGER_ORIGIN || 'https://tracker.04052001.xyz',
+  ),
   fetch = globalThis.fetch,
   tls,
 } = {}) {
-  const digest = (value) => createHash('sha256').update(value).digest();
-  const credential = password
-    ? digest('Basic ' + Buffer.from('ledger:' + password).toString('base64'))
-    : null;
   let busy = false;
 
   const listen = tls
@@ -261,19 +264,45 @@ export function createLedgerServer({
       'Content-Security-Policy',
       "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     );
-    if (
-      credential &&
-      !timingSafeEqual(credential, digest(request.headers.authorization ?? ''))
-    ) {
-      response.setHeader(
-        'WWW-Authenticate',
-        'Basic realm="Ledger", charset="UTF-8"',
-      );
-      return send(response, 401, {
-        error: 'Войдите, чтобы открыть приложение.',
+    const pathname = request.url.split('?', 1)[0];
+    try {
+      auth.checkRequest(request);
+      if (pathname.startsWith('/api/auth/')) {
+        let body = {};
+        if (request.method === 'POST') {
+          if (request.headers['content-type'] !== 'application/json')
+            throw new AuthError(415, 'Требуется JSON.');
+          try {
+            body = JSON.parse(await readUpload(request, 64 * 1024));
+          } catch (error) {
+            throw error.status
+              ? error
+              : new AuthError(400, 'Некорректный JSON.');
+          }
+          if (!body || typeof body !== 'object')
+            throw new AuthError(400, 'Требуется объект.');
+        }
+        return send(
+          response,
+          200,
+          await auth.handle(
+            pathname.slice('/api/auth/'.length),
+            request,
+            response,
+            body,
+          ),
+        );
+      }
+      if (pathname === '/api/statement' && !auth.session(request))
+        throw new AuthError(
+          401,
+          'Войдите с Passkey, чтобы импортировать выписку.',
+        );
+    } catch (error) {
+      return send(response, error.status || 500, {
+        error: error.status ? error.message : 'Ошибка авторизации.',
       });
     }
-    const pathname = request.url.split('?', 1)[0];
     if (pathname === '/api/statement' && request.method === 'POST') {
       if (
         request.headers['sec-fetch-site'] === 'cross-site' ||
@@ -309,7 +338,10 @@ export function createLedgerServer({
     }
     try {
       const file = pathname === '/' ? '/index.html' : pathname;
-      const body = await readFile(new URL('./public' + file, import.meta.url));
+      const source = file.startsWith('/passkey/')
+        ? './node_modules/@passwordless-id/webauthn/dist/esm/' + basename(file)
+        : './public' + file;
+      const body = await readFile(new URL(source, import.meta.url));
       response.writeHead(200, {
         'Content-Type': files.get(pathname),
         'Cache-Control': 'no-cache',
@@ -327,12 +359,7 @@ if (
 ) {
   const host = process.env.LEDGER_HOST || '127.0.0.1';
   const port = Number(process.env.PORT || '8080');
-  if (
-    !['127.0.0.1', '::1', 'localhost'].includes(host) &&
-    !process.env.LEDGER_PASSWORD
-  ) {
-    throw new Error('Задайте LEDGER_PASSWORD для сетевого доступа.');
-  }
+  process.umask(0o077);
   const certPath = process.env.LEDGER_TLS_CERT;
   const keyPath = process.env.LEDGER_TLS_KEY;
   if (Boolean(certPath) !== Boolean(keyPath))

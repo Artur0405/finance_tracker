@@ -1,7 +1,16 @@
 import { makeId, newLedger, runDue } from './ledger.mjs';
 
+const { account } = JSON.parse(localStorage.getItem('tracker-session'));
+const legacyOwner = localStorage.getItem('tracker-local-owner');
+if (!legacyOwner) localStorage.setItem('tracker-local-owner', account);
+const namespace =
+  !legacyOwner || legacyOwner === account
+    ? 'finance-tracker'
+    : 'finance-tracker-' + account;
+export const profileStorageKey = namespace + '-profile';
+
 const db = new Promise((resolve, reject) => {
-  const open = indexedDB.open('finance-tracker', 1);
+  const open = indexedDB.open(namespace, 1);
   open.onupgradeneeded = () => open.result.createObjectStore('ledger');
   open.onsuccess = () => resolve(open.result);
   open.onerror = () => reject(open.error);
@@ -10,7 +19,7 @@ const db = new Promise((resolve, reject) => {
 const personal = { id: 'state', name: 'Личный' };
 export const profileId =
   new URLSearchParams(location.search).get('profile') ||
-  localStorage.getItem('finance-tracker-profile') ||
+  localStorage.getItem(profileStorageKey) ||
   personal.id;
 
 async function record(key, write, action) {

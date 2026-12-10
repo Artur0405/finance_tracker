@@ -25,6 +25,7 @@ async function request(server, url, method = 'GET', data = '', headers = {}) {
     Promise.resolve(server.listeners('request')[0](req, res)).catch(reject);
   });
 }
+const auth = { checkRequest() {}, session: () => ({ account: 'artur' }) };
 const headers = {
   'content-type': 'application/octet-stream',
   'x-account-currency': 'AMD',
@@ -45,7 +46,7 @@ test('PDF → строгая схема → предварительный пр�
   let calls = 0;
   const server = createLedgerServer({
     apiKey: 'test',
-    password: '',
+    auth,
     fetch: async (url, opts) => {
       calls++;
       const payload = JSON.parse(opts.body);
@@ -92,12 +93,15 @@ test('PDF → строгая схема → предварительный пр�
   assert.equal(s.transactions[0].bankRef, '42');
 });
 test('каждый файл оболочки PWA доступен, исходный сервер скрыт', async () => {
-  const server = createLedgerServer({ password: '' });
+  const server = createLedgerServer({ auth });
   for (const path of [
     '/',
     '/index.html',
     '/styles.css',
     '/app.mjs',
+    '/entry.mjs',
+    '/passkey/client.js',
+    '/passkey/utils.js',
     '/storage.mjs',
     '/ledger.mjs',
     '/manifest.webmanifest',
@@ -115,13 +119,12 @@ test('ошибка при отсутствии ключа, неверной си
   const post = (server, data) =>
     request(server, '/api/statement', 'POST', data, headers);
   assert.equal(
-    (await post(createLedgerServer({ apiKey: '', password: '' }), '%PDF-1'))
-      .status,
+    (await post(createLedgerServer({ apiKey: '', auth }), '%PDF-1')).status,
     503,
   );
   const server = createLedgerServer({
     apiKey: 'test',
-    password: '',
+    auth,
     fetch: async () => Response.json({ status: 'incomplete' }),
   });
   assert.equal((await post(server, 'image')).status, 415);

@@ -3,6 +3,7 @@ import {
   profiles,
   createProfile,
   profileId,
+  profileStorageKey,
 } from './storage.mjs';
 import {
   categories,
@@ -447,6 +448,11 @@ async function upload(form) {
       },
       body: file,
     });
+    if (response.status === 401) {
+      localStorage.removeItem('tracker-session');
+      location.reload();
+      return;
+    }
     const result = await response.json();
     if (!response.ok) throw Error(result.error);
     state = await accessLedger();
@@ -678,11 +684,11 @@ function profileView() {
           `<div class="line"><strong>${esc(p.name)}</strong>${p.id === profileId ? 'Текущий профиль' : '<button data-profile="' + esc(p.id) + '">Открыть</button>'}</div>`,
       )
       .join('') +
-    '<div class="actions"><button data-action="profile">Новый профиль</button><button data-action="backup">Скачать копию текущего профиля</button></div><label>Восстановить из копии<input id="restore-file" type="file" accept=".json,application/json"></label></section>'
+    '<div class="actions"><button data-action="profile">Новый профиль</button><button data-action="backup">Скачать копию текущего профиля</button></div><label>Восстановить из копии<input id="restore-file" type="file" accept=".json,application/json"></label></section><section class="card"><h2>Вход в аккаунт</h2><div class="actions"><button data-signout="logout">Выйти</button><button data-signout="logout-all">Выйти на всех устройствах</button></div></section>'
   );
 }
 function switchProfile(id) {
-  localStorage.setItem('finance-tracker-profile', id);
+  localStorage.setItem(profileStorageKey, id);
   location.assign('/?profile=' + encodeURIComponent(id));
 }
 function newProfileDialog(name = '', restored) {

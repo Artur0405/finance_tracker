@@ -1,0 +1,12 @@
+{
+  "name": "finance-tracker",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12" },
+  "scripts": {
+    "start": "node --experimental-sqlite server.mjs",
+    "account": "node --experimental-sqlite account.mjs",
+    "test": "node --experimental-sqlite --test tests/*.test.mjs"
+  },
+  "dependencies": { "@passwordless-id/webauthn": "2.3.1" }
+}

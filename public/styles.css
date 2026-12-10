@@ -372,3 +372,35 @@ a:focus-visible {
     margin-top: 8px;
   }
 }
+
+body.locked {
+  display: grid;
+  grid-template-columns: 1fr;
+  place-items: center;
+  padding: 20px;
+}
+body.locked > aside,
+body.locked > main,
+body:not(.locked) > #login {
+  display: none;
+}
+#login {
+  width: min(100%, 390px);
+  display: grid;
+  gap: 20px;
+  padding: 28px;
+}
+#login h1 {
+  font-size: 32px;
+}
+#login summary {
+  cursor: pointer;
+}
+#enroll {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+#login-info {
+  color: var(--muted);
+}
