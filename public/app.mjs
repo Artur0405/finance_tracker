@@ -1,5 +1,6 @@
 import {
   accessLedger,
+  importDevice,
   profiles,
   createProfile,
   profileId,
@@ -21,6 +22,8 @@ import {
   makeId,
   matchStatement,
   saveStatement,
+  applyBatch,
+  finishBatchReview,
   transactionFingerprint,
 } from './ledger.mjs';
 
@@ -385,12 +388,126 @@ const labels = {
   review: 'Требует проверки',
   duplicate: 'Совпадение в выписке или журнале',
 };
+let batchJobs = [];
+let syncing = false;
+let queueError = '';
+const device = await importDevice();
+const deviceHeaders = { 'x-import-device': device };
+
+async function batchApi(path = '', method = 'GET') {
+  const response = await fetch('/api/batches' + path, {
+    method,
+    headers: deviceHeaders,
+    cache: 'no-store',
+  });
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || 'Очередь Batch недоступна.');
+  return data;
+}
+function batchView() {
+  const jobs = batchJobs.filter((j) => j.profile === profileId);
+  const history = state.imports
+    .filter((i) => i.batch)
+    .slice()
+    .reverse();
+  const reports = [
+    ...history.filter((i) => i.review?.length),
+    ...history.filter((i) => !i.review?.length).slice(0, 5),
+  ];
+  if (!jobs.length && !reports.length && !queueError) return '';
+  return (
+    '<section class="card" id="batch-list"><h2>Выписки Batch</h2>' +
+    (queueError ? '<p>' + esc(queueError) + '</p>' : '') +
+    jobs
+      .map(
+        (j) =>
+          '<p>' +
+          esc(accountById(j.account)?.name) +
+          ' · ' +
+          (j.status === 'failed'
+            ? 'Ошибка обработки. Можно закрыть задание и отправить файл заново. <button data-dismiss="' +
+              esc(j.id) +
+              '">Закрыть</button>'
+            : j.status === 'ready'
+              ? 'Получаем результат…'
+              : 'В обработке…') +
+          '</p>',
+      )
+      .join('') +
+    reports
+      .map(
+        (i) =>
+          '<p>' +
+          esc(accountById(i.accountId)?.name) +
+          ' · Добавлено: ' +
+          esc(i.added) +
+          ' · Совпадений: ' +
+          esc(i.skipped) +
+          (i.review?.length
+            ? ' <button data-review-hash="' +
+              esc(i.hash) +
+              '" data-review-account="' +
+              esc(i.accountId) +
+              '">Проверить (' +
+              esc(i.review.length) +
+              ')</button>'
+            : '') +
+          '</p>' +
+          (i.warnings || []).map((w) => '<p>' + esc(w) + '</p>').join(''),
+      )
+      .join('') +
+    '</section>'
+  );
+}
+async function syncBatches() {
+  if (syncing || document.hidden || !navigator.onLine) return;
+  syncing = true;
+  let changed = false;
+  try {
+    batchJobs = await batchApi();
+    queueError = '';
+    for (const job of [...batchJobs]) {
+      if (job.status !== 'ready') continue;
+      try {
+        const result = await batchApi('/' + job.id);
+        await accessLedger(
+          (s) => applyBatch(s, job.account, result),
+          job.profile,
+        );
+        if (job.profile === profileId) changed = true;
+        await batchApi('/' + job.id, 'POST');
+        batchJobs = batchJobs.filter((j) => j.id !== job.id);
+      } catch (error) {
+        queueError = error.message;
+      }
+    }
+  } catch {
+    queueError =
+      'Не удалось проверить очередь Batch. Повторим при подключении.';
+  } finally {
+    syncing = false;
+  }
+  if (changed) state = await accessLedger();
+  if (page === 'import' && !draft) {
+    const list = $('#batch-status');
+    if (list) list.innerHTML = batchView();
+  } else if (changed && !draft && !processing && !$('#dialog').open) render();
+}
+
 function importView() {
   if (!draft) {
     const bankAccounts = state.accounts.filter((a) => a.bankId);
     if (!bankAccounts.length)
       return '<section class="card"><h2>Счёт для выписки</h2><p class="empty">Добавьте банк и счёт, на который записать операции.</p><div class="actions"><button data-page="accounts">Перейти к счетам</button></div></section>';
-    return `<form id="upload" class="card"><h2>Банковская выписка</h2><p class="empty">Файл будет отправлен в OpenAI для распознавания. Затем вы сможете проверить каждую строку.</p><div class="controls">${select('account', 'Счёт для импорта', accounts(bankAccounts), importAccount)}<label>Файл выписки<input required name="file" type="file" accept=".pdf,.csv,.tsv,.txt"></label></div><div class="actions"><button class="primary" ${processing ? 'disabled' : ''}>${processing ? 'Распознаём выписку…' : 'Распознать выписку'}</button></div></form>`;
+    return `<div id="batch-status">${batchView()}</div><form id="upload" class="card"><h2>Банковская выписка</h2><p class="empty">Файл будет отправлен в OpenAI для распознавания. В Standard вы проверите строки сразу. В Batch новые операции добавятся автоматически, спорные останутся на проверку.</p><div class="controls">${select('account', 'Счёт для импорта', accounts(bankAccounts), importAccount)}${select(
+      'mode',
+      'Обработка',
+      [
+        ['standard', 'Standard · сразу'],
+        ['batch', 'Batch · до 24 часов'],
+      ],
+      'standard',
+    )}<label>Файл выписки<input required name="file" type="file" accept=".pdf,.csv,.tsv,.txt"></label></div><div class="actions"><button class="primary" ${processing ? 'disabled' : ''}>${processing ? 'Распознаём выписку…' : 'Распознать выписку'}</button></div></form>`;
   }
   return `<section class="card"><h2>Проверка операций</h2><p>${esc(accountLabel(accountById(draft.accountId)))} · ${draft.rows.length} строк</p>${draft.warnings.map((w) => `<p class="source">${esc(w)}</p>`).join('')}${draft.rows
     .map(
@@ -407,12 +524,13 @@ function importView() {
     )
     .join(
       '',
-    )}<div class="actions"><button class="primary" data-action="confirm">Сохранить выбранные</button><button data-action="cancel">Отменить импорт</button></div></section>`;
+    )}<div class="actions"><button class="primary" data-action="confirm">${draft.batch ? 'Завершить проверку' : 'Сохранить выбранные'}</button><button data-action="cancel">${draft.batch ? 'Проверить позже' : 'Отменить импорт'}</button></div></section>`;
 }
 async function upload(form) {
   if (processing) return;
   const file = form.elements.file.files[0],
     account = accountById(form.elements.account.value);
+  const batch = form.elements.mode.value === 'batch';
   importAccount = account.id;
   processing = true;
   render();
@@ -438,6 +556,14 @@ async function upload(form) {
       method: 'POST',
       headers: {
         'content-type': 'application/octet-stream',
+        ...(batch
+          ? {
+              ...deviceHeaders,
+              'x-import-mode': 'batch',
+              'x-profile': encodeURIComponent(profileId),
+              'x-account': encodeURIComponent(account.id),
+            }
+          : {}),
         'x-account-currency': account.currency,
         'x-file-name':
           'statement.' +
@@ -455,6 +581,15 @@ async function upload(form) {
     }
     const result = await response.json();
     if (!response.ok) throw Error(result.error);
+    if (batch) {
+      message(
+        result.status === 'failed'
+          ? 'Предыдущая отправка завершилась ошибкой. Закройте задание и повторите импорт.'
+          : 'Выписка в очереди Batch.',
+      );
+      await syncBatches();
+      return;
+    }
     state = await accessLedger();
     if (seen(result.fileHash)) throw Error(reused);
     const statuses = matchStatement(state.transactions, account, result.rows);
@@ -520,6 +655,50 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('button');
   if (!b || !state) return;
   try {
+    if (b.dataset.dismiss) {
+      await batchApi('/' + b.dataset.dismiss, 'POST');
+      await syncBatches();
+      return;
+    }
+    if (b.dataset.reviewHash) {
+      state = await accessLedger();
+      const item = state.imports.find(
+        (i) =>
+          i.hash === b.dataset.reviewHash &&
+          i.accountId === b.dataset.reviewAccount,
+      );
+      if (!item?.review?.length) {
+        render();
+        return;
+      }
+      importAccount = item.accountId;
+      const matches = matchStatement(
+        state.transactions,
+        accountById(item.accountId),
+        item.review,
+      );
+      draft = {
+        batch: true,
+        fileHash: item.hash,
+        accountId: item.accountId,
+        warnings: item.warnings,
+        revision: state.revision,
+        rows: item.review.map((row, i) => ({
+          ...row,
+          status: matches[i] === 'duplicate' ? 'duplicate' : 'review',
+          selected: false,
+          sourceKey:
+            parseAmount(row.amount) && row.date && row.description
+              ? transactionFingerprint({
+                  ...row,
+                  cents: String(parseAmount(row.amount)),
+                })
+              : '',
+        })),
+      };
+      render();
+      return;
+    }
     if (await extraAction(b)) return;
     if (b.dataset.page) {
       if (b.dataset.page === 'profiles') profileList = await profiles();
@@ -544,12 +723,25 @@ document.addEventListener('click', async (e) => {
         rows: draft.rows.map((row) => ({ ...row })),
       };
       const saved = submitted.rows.filter((r) => r.selected).length;
+      if (
+        submitted.batch &&
+        saved < submitted.rows.length &&
+        !confirm(
+          'Завершить проверку? Пропустить строк: ' +
+            (submitted.rows.length - saved),
+        )
+      ) {
+        b.disabled = false;
+        return;
+      }
       state = await accessLedger((s) => {
         if (s.revision !== submitted.revision)
           throw Error(
             'Журнал изменился во время проверки. Отмените импорт и откройте выписку заново.',
           );
-        saveStatement(s, accountById(submitted.accountId), submitted);
+        const account = s.accounts.find((a) => a.id === submitted.accountId);
+        if (submitted.batch) finishBatchReview(s, account, submitted);
+        else saveStatement(s, account, submitted);
       });
       draft = null;
       page = 'journal';
@@ -611,6 +803,10 @@ window.addEventListener('focus', () => {
 });
 profileList = await profiles();
 await refresh();
+void syncBatches();
+setInterval(syncBatches, 45000);
+window.addEventListener('online', syncBatches);
+document.addEventListener('visibilitychange', syncBatches);
 setInterval(() => {
   if (
     !document.hidden &&

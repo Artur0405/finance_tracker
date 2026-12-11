@@ -182,12 +182,17 @@ export function saveStatement(state, account, draft) {
     )
   )
     throw new Error('Этот файл уже сохранён для счёта.');
+  appendRows(state, account, draft.rows);
+  state.imports.push({ accountId: account.id, hash: draft.fileHash });
+}
+
+function appendRows(state, account, rows) {
   const refs = new Set(
     state.transactions
       .filter((t) => t.accountId === account.id && t.bankRef)
       .map((t) => t.bankRef),
   );
-  const result = draft.rows
+  const result = rows
     .filter((r) => r.selected)
     .map((r) => {
       if (r.currency !== account.currency)
@@ -208,7 +213,46 @@ export function saveStatement(state, account, draft) {
     });
   if (!result.length) throw new Error('Выберите хотя бы одну операцию.');
   state.transactions.push(...result);
-  state.imports.push({ accountId: account.id, hash: draft.fileHash });
+}
+
+export function applyBatch(state, accountId, result) {
+  if (
+    state.imports.some(
+      (i) => i.hash === result.fileHash && i.accountId === accountId,
+    )
+  )
+    return;
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) throw Error('Исходный счёт Batch не найден.');
+  const matches = matchStatement(state.transactions, account, result.rows);
+  const ready = [],
+    review = [];
+  result.rows.forEach((row, i) => {
+    if (matches[i] === 'duplicate') return;
+    if (matches[i] === 'review' || result.warnings.length) review.push(row);
+    else ready.push({ ...row, selected: true });
+  });
+  if (ready.length) appendRows(state, account, ready);
+  state.imports.push({
+    accountId,
+    hash: result.fileHash,
+    batch: true,
+    added: ready.length,
+    skipped: result.rows.length - ready.length - review.length,
+    review,
+    warnings: result.warnings,
+  });
+}
+
+export function finishBatchReview(state, account, draft) {
+  const item = state.imports.find(
+    (i) => i.accountId === account.id && i.hash === draft.fileHash && i.batch,
+  );
+  if (!item?.review?.length) throw Error('Проверка уже завершена.');
+  const count = draft.rows.filter((r) => r.selected).length;
+  if (count) appendRows(state, account, draft.rows);
+  item.added += count;
+  item.review = [];
 }
 
 export function makeId() {
@@ -396,6 +440,33 @@ export function readBackup(file) {
     s.imports.some((i) => !i || !account(i.accountId) || !text(i.hash))
   )
     fail();
+  for (const receipt of s.imports.filter((i) => i.batch)) {
+    if (
+      !Number.isSafeInteger(receipt.added) ||
+      receipt.added < 0 ||
+      !Number.isSafeInteger(receipt.skipped) ||
+      receipt.skipped < 0 ||
+      !Array.isArray(receipt.warnings) ||
+      !receipt.warnings.every((w) => typeof w === 'string') ||
+      !Array.isArray(receipt.review) ||
+      receipt.review.length > 1000 ||
+      !receipt.review.every(
+        (row) =>
+          row &&
+          [
+            'bankRef',
+            'issue',
+            'time',
+            'date',
+            'amount',
+            'category',
+            'description',
+            'currency',
+          ].every((k) => typeof row[k] === 'string'),
+      )
+    )
+      fail();
+  }
   for (const r of s.schedules) {
     if (
       (r.next !== null && !validDate(r.next)) ||

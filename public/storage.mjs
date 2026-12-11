@@ -58,11 +58,11 @@ export function createProfile(name, ledger = newLedger()) {
     return id;
   });
 }
-export function accessLedger(change) {
-  return record(profileId, true, (state, store) => {
+export function accessLedger(change, target = profileId) {
+  return record(target, true, (state, store) => {
     if (
-      profileId !== 'state' &&
-      (!/^profile-[a-f0-9]{32}$/.test(profileId) || !state)
+      target !== 'state' &&
+      (!/^profile-[a-f0-9]{32}$/.test(target) || !state)
     )
       throw Error('Профиль не найден.');
     state ??= newLedger();
@@ -79,8 +79,17 @@ export function accessLedger(change) {
     }
     if (due || change) {
       state.revision = (state.revision || 0) + 1;
-      store.put(state, profileId);
+      store.put(state, target);
     }
     return state;
+  });
+}
+
+export function importDevice() {
+  return record('batch-device', true, (id, store) => {
+    if (id) return id;
+    const created = makeId();
+    store.put(created, 'batch-device');
+    return created;
   });
 }

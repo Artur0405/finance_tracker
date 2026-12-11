@@ -172,3 +172,54 @@ test('время различает покупки, старые строки б
   );
   assert.throws(() => validateTransaction({ ...coffee, time: '24:01' }));
 });
+
+test('Batch пересчитывает совпадения, применяет только новые строки и переживает повторную доставку', async () => {
+  const { applyBatch, finishBatchReview } =
+    await import('../public/ledger.mjs');
+  const state = newLedger(),
+    account = state.accounts[0];
+  const row = {
+    date: '2026-12-01',
+    time: '',
+    currency: 'AMD',
+    description: 'Магазин',
+    amount: '-350',
+    category: 'food',
+    bankRef: '',
+    issue: '',
+  };
+  saveStatement(state, account, {
+    fileHash: 'older',
+    rows: [{ ...row, selected: true }],
+  });
+  const result = {
+    fileHash: 'later',
+    warnings: [],
+    rows: [
+      row,
+      { ...row, description: 'Такси', amount: '-500' },
+      { ...row, amount: '', issue: 'Не видна сумма' },
+    ],
+  };
+  applyBatch(state, account.id, result);
+  applyBatch(state, account.id, result);
+  const receipt = state.imports.at(-1);
+  assert.equal(state.transactions.length, 2);
+  assert.equal(receipt.added, 1);
+  assert.equal(receipt.skipped, 1);
+  assert.equal(receipt.review.length, 1);
+  finishBatchReview(state, account, {
+    ...result,
+    rows: [{ ...receipt.review[0], amount: '-400', selected: true }],
+  });
+  assert.equal(state.transactions.length, 3);
+  assert.equal(receipt.review.length, 0);
+  assert.equal(receipt.added, 2);
+  applyBatch(state, account.id, {
+    fileHash: 'warning',
+    rows: [{ ...row, amount: '-802' }],
+    warnings: ['Суммы неразборчивы'],
+  });
+  assert.equal(state.transactions.length, 3);
+  assert.equal(state.imports.at(-1).review.length, 1);
+});

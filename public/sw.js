@@ -1,4 +1,4 @@
-const cacheName = 'finance-tracker-shell-v3';
+const cacheName = 'finance-tracker-shell-v4';
 const shell = [
   '/',
   '/index.html',

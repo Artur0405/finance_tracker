@@ -130,3 +130,123 @@ test('ошибка при отсутствии ключа, неверной си
   assert.equal((await post(server, 'image')).status, 415);
   assert.equal((await post(server, '%PDF-1')).status, 422);
 });
+
+test('Batch использует запрос Standard и доставляет результат после рестарта только исходному аккаунту и устройству', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const row = {
+    description: 'Аптека',
+    date: '2026-12-01',
+    time: '12:01',
+    currency: 'AMD',
+    amount: '-800',
+    category: 'health',
+    bankRef: null,
+    issue: null,
+  };
+  const output = {
+    status: 'completed',
+    output: [
+      {
+        content: [
+          {
+            type: 'output_text',
+            text: JSON.stringify({ warnings: [], rows: [row] }),
+          },
+        ],
+      },
+    ],
+  };
+  let job,
+    standard,
+    uploads = 0,
+    owner = 'artur';
+  const opts = {
+    db,
+    apiKey: 'test',
+    auth: { checkRequest() {}, session: () => owner && { account: owner } },
+    fetch: async (url, req) => {
+      switch (new URL(url).pathname) {
+        case '/v1/responses':
+          standard = JSON.parse(req.body);
+          return Response.json(output);
+        case '/v1/files':
+          uploads++;
+          job = JSON.parse(await req.body.get('file').text());
+          return Response.json({ id: 'file-in' });
+        case '/v1/batches':
+          assert.equal(JSON.parse(req.body).input_file_id, 'file-in');
+          return Response.json({ id: 'batch-test' });
+        case '/v1/batches/batch-test':
+          return Response.json({
+            status: 'completed',
+            output_file_id: 'file-out',
+          });
+        case '/v1/files/file-out/content':
+          return new Response(
+            JSON.stringify({
+              custom_id: job.custom_id,
+              response: { status_code: 200, body: output },
+            }) + '\n',
+          );
+        default:
+          throw Error(url);
+      }
+    },
+  };
+  const h = {
+    ...headers,
+    'x-import-device': 'a'.repeat(32),
+    'x-import-mode': 'batch',
+    'x-profile': 'state',
+    'x-account': 'bank-1',
+  };
+  const pdf = '%PDF-1.7 test';
+  let server = createLedgerServer(opts);
+  const standardResult = await request(
+    server,
+    '/api/statement',
+    'POST',
+    pdf,
+    headers,
+  );
+  const submit = () => request(server, '/api/statement', 'POST', pdf, h);
+  const res = await submit();
+  assert.equal(res.status, 202);
+  assert.equal((await submit()).body, res.body);
+  assert.equal(uploads, 1);
+  assert.deepEqual(job.body, standard);
+  assert.equal(standard.model, process.env.OPENAI_MODEL || 'gpt-6.1-terra');
+  server = createLedgerServer(opts);
+  server.emit('listening');
+  t.after(() => server.emit('close'));
+  const path = '/api/batches/' + job.custom_id;
+  let result;
+  for (let i = 0; i < 30; i++) {
+    result = await request(server, path, 'GET', '', h);
+    if (result.status === 200) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(result.status, 200);
+  assert.deepEqual(JSON.parse(result.body), JSON.parse(standardResult.body));
+  assert.equal(
+    (
+      await request(server, path, 'GET', '', {
+        ...h,
+        'x-import-device': 'b'.repeat(32),
+      })
+    ).status,
+    404,
+  );
+  owner = 'wife';
+  assert.equal((await request(server, path, 'POST', '', h)).status, 404);
+  owner = null;
+  assert.equal((await request(server, path, 'GET', '', h)).status, 401);
+  owner = 'artur';
+  assert.equal((await request(server, path, 'POST', '', h)).status, 200);
+  assert.equal(
+    (await request(server, '/api/batches', 'GET', '', h)).body,
+    '[]',
+  );
+});
