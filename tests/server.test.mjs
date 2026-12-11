@@ -40,6 +40,9 @@ test('PDF → строгая схема → предварительный пр�
     currency: 'AMD',
     description: 'Shop',
     bankRef: '42',
+    transferParty: null,
+    ownershipUnclear: false,
+    descriptionIncomplete: false,
     category: 'food',
     issue: null,
   };

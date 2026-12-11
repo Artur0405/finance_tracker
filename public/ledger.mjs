@@ -175,6 +175,28 @@ export function matchStatement(transactions, account, rows) {
   });
 }
 
+function normalizeName(name) {
+  return name.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu, ' ');
+}
+
+export function classifyStatementRows(state, rows) {
+  const names = new Set((state.ownerNames || []).map(normalizeName));
+  return rows.map((row) => {
+    if (row.descriptionIncomplete) return { ...row, category: 'other' };
+    if (row.category !== 'other') return row;
+    if (row.transferParty && names.has(normalizeName(row.transferParty)))
+      return { ...row, category: 'transfer' };
+    if (row.ownershipUnclear) {
+      const question = row.transferParty
+        ? 'Проверьте, ваш ли это счёт. Получатель или плательщик: ' +
+          row.transferParty
+        : 'Проверьте, был ли это перевод между вашими счетами.';
+      return { ...row, issue: [row.issue, question].filter(Boolean).join(' ') };
+    }
+    return row;
+  });
+}
+
 export function saveStatement(state, account, draft) {
   if (
     state.imports.some(
@@ -205,6 +227,7 @@ function appendRows(state, account, rows) {
       const entry = validateTransaction(r);
       return {
         ...entry,
+        ...(r.descriptionIncomplete && { descriptionIncomplete: true }),
         id: makeId(),
         accountId: account.id,
         bankRef: r.bankRef,
@@ -224,10 +247,11 @@ export function applyBatch(state, accountId, result) {
     return;
   const account = state.accounts.find((a) => a.id === accountId);
   if (!account) throw Error('Исходный счёт Batch не найден.');
-  const matches = matchStatement(state.transactions, account, result.rows);
+  const rows = classifyStatementRows(state, result.rows);
+  const matches = matchStatement(state.transactions, account, rows);
   const ready = [],
     review = [];
-  result.rows.forEach((row, i) => {
+  rows.forEach((row, i) => {
     if (matches[i] === 'duplicate') return;
     if (matches[i] === 'review' || result.warnings.length) review.push(row);
     else ready.push({ ...row, selected: true });
@@ -395,6 +419,16 @@ export function readBackup(file) {
   )
     fail();
   const s = file.ledger;
+  if (
+    s?.ownerNames !== undefined &&
+    (!Array.isArray(s.ownerNames) ||
+      s.ownerNames.length > 20 ||
+      !s.ownerNames.every(
+        (n) => typeof n === 'string' && n.trim().length > 0 && n.length <= 180,
+      ))
+  )
+    fail();
+
   const integer = (v) => typeof v === 'string' && /^-?\d{1,18}$/.test(v);
   const text = (v) => typeof v === 'string' && v.length > 0;
   for (const key of ['banks', 'accounts', 'transactions', 'schedules']) {

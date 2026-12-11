@@ -20,6 +20,7 @@ import {
   linkTransfer,
   summarize,
   makeId,
+  classifyStatementRows,
   matchStatement,
   saveStatement,
   applyBatch,
@@ -104,7 +105,7 @@ function rowsHTML(rows) {
     rows
       .map(
         (t) =>
-          `<button class="line tx" data-edit="${esc(t.id)}"><span><b>${esc(t.description)}</b><small>${esc(t.date)} ${esc(t.time)} · ${esc(categories[t.category])} · ${esc(accountLabel(accountById(t.accountId)))}</small></span><strong class="${BigInt(t.cents) > 0n ? 'positive' : ''}">${formatAmount(t.cents, accountById(t.accountId).currency)}</strong></button>`,
+          `<button class="line tx" data-edit="${esc(t.id)}"><span><b>${esc(t.description)}</b><small>${t.descriptionIncomplete ? 'Неполное описание · ' : ''}${esc(t.date)} ${esc(t.time)} · ${esc(categories[t.category])} · ${esc(accountLabel(accountById(t.accountId)))}</small></span><strong class="${BigInt(t.cents) > 0n ? 'positive' : ''}">${formatAmount(t.cents, accountById(t.accountId).currency)}</strong></button>`,
       )
       .join('') || empty('За выбранный период операций пока нет.')
   );
@@ -512,7 +513,7 @@ function importView() {
   return `<section class="card"><h2>Проверка операций</h2><p>${esc(accountLabel(accountById(draft.accountId)))} · ${draft.rows.length} строк</p>${draft.warnings.map((w) => `<p class="source">${esc(w)}</p>`).join('')}${draft.rows
     .map(
       (r, i) =>
-        `<div class="review" data-row="${i}"><label class="check"><input type="checkbox" name="selected" ${r.selected ? 'checked' : ''}><span class="match-status">${labels[r.status]}</span> · строка ${i + 1}</label>${r.issue ? `<p class="source">${esc(r.issue)}</p>` : ''}<div class="rowform">${input('date', 'Дата', r.date, 'date')}${input('time', 'Время', r.time, 'time')}${input('amount', 'Сумма со знаком', r.amount)}${select(
+        `<div class="review" data-row="${i}"><label class="check"><input type="checkbox" name="selected" ${r.selected ? 'checked' : ''}><span class="match-status">${labels[r.status]}</span> · строка ${i + 1}</label>${r.descriptionIncomplete ? '<p class="source">Неполное описание в выписке</p>' : ''}${r.issue ? `<p class="source">${esc(r.issue)}</p>` : ''}<div class="rowform">${input('date', 'Дата', r.date, 'date')}${input('time', 'Время', r.time, 'time')}${input('amount', 'Сумма со знаком', r.amount)}${select(
           'currency',
           'Валюта',
           Array.from(new Set([r.currency, ...currencies])).map((c) => [
@@ -592,6 +593,7 @@ async function upload(form) {
     }
     state = await accessLedger();
     if (seen(result.fileHash)) throw Error(reused);
+    result.rows = classifyStatementRows(state, result.rows);
     const statuses = matchStatement(state.transactions, account, result.rows);
     draft = {
       ...result,
@@ -880,7 +882,7 @@ function profileView() {
           `<div class="line"><strong>${esc(p.name)}</strong>${p.id === profileId ? 'Текущий профиль' : '<button data-profile="' + esc(p.id) + '">Открыть</button>'}</div>`,
       )
       .join('') +
-    '<div class="actions"><button data-action="profile">Новый профиль</button><button data-action="backup">Скачать копию текущего профиля</button></div><label>Восстановить из копии<input id="restore-file" type="file" accept=".json,application/json"></label></section><section class="card"><h2>Вход в аккаунт</h2><div class="actions"><button data-signout="logout">Выйти</button><button data-signout="logout-all">Выйти на всех устройствах</button></div></section>'
+    '<div class="actions"><button data-action="profile">Новый профиль</button><button data-action="backup">Скачать копию текущего профиля</button></div><button data-action="owner-names">Мои имена в выписках</button><label>Восстановить из копии<input id="restore-file" type="file" accept=".json,application/json"></label></section><section class="card"><h2>Вход в аккаунт</h2><div class="actions"><button data-signout="logout">Выйти</button><button data-signout="logout-all">Выйти на всех устройствах</button></div></section>'
   );
 }
 function switchProfile(id) {
@@ -948,7 +950,27 @@ async function extraAction(b) {
     filter.to = period === 'all' ? '' : dateToday();
     render();
   } else if (b.dataset.profile) switchProfile(b.dataset.profile);
-  else if (action === 'profile') newProfileDialog();
+  else if (action === 'owner-names') {
+    openEditor(
+      'Мои имена в выписках',
+      '<label>Имя владельца в каждом написании, по одному на строку<textarea name="names" rows="5" maxlength="3620">' +
+        esc((state.ownerNames || []).join('\n')) +
+        '</textarea></label><p>Для текущего профиля. При точном совпадении получателя или плательщика личный перевод получит категорию «Перевод между своими счетами».</p>',
+      (s, d) => {
+        const names = [
+          ...new Set(
+            d.names
+              .split(/\r?\n/)
+              .map((n) => n.trim())
+              .filter(Boolean),
+          ),
+        ];
+        if (names.length > 20 || names.some((n) => n.length > 180))
+          throw Error('Не более 20 имён, до 180 символов каждое.');
+        s.ownerNames = names;
+      },
+    );
+  } else if (action === 'profile') newProfileDialog();
   else if (action === 'link') linkDialog();
   else if (action === 'schedule') {
     operation();

@@ -50,10 +50,16 @@ const schema = {
           'description',
           'category',
           'currency',
+          'transferParty',
+          'ownershipUnclear',
+          'descriptionIncomplete',
           'bankRef',
           'issue',
         ],
         properties: {
+          transferParty: nullable,
+          ownershipUnclear: { type: 'boolean' },
+          descriptionIncomplete: { type: 'boolean' },
           bankRef: nullable,
           issue: nullable,
           time: nullable,
@@ -152,8 +158,10 @@ async function prepareStatement(request, config) {
         'One transaction per booked row, in statement order. Preserve repeated rows. Exclude headers, pending items, balances and totals.',
         'Return the printed transaction time as HH:MM (24-hour, drop seconds), or null if absent. Never infer midnight. Use booking date YYYY-MM-DD and exact signed decimal amount in the statement account currency. Inflow positive, outflow negative.',
         'Use the booked account amount if a foreign original amount is also shown. Never convert amounts. Set unknown date, amount or currency to null. Use ISO currency codes.',
-        'Preserve the original booking description and language, omitting personal identifiers, card/account numbers and addresses. bankRef is a stable bank transaction reference if explicitly printed, otherwise null. Never use a row number, merchant name or account number as bankRef. Put a short Russian explanation of any uncertainty about the row in issue, otherwise null.',
-        'Use transfer only when the document explicitly identifies movement between the owner’s own accounts or a cash withdrawal/deposit. Use other for uncertain categories.',
+        'Preserve the original booking description and language, omitting personal identifiers, card/account numbers and addresses. bankRef is a stable bank transaction reference if explicitly printed, otherwise null. Never use a row number, merchant name or account number as bankRef. In issue report only an independent problem affecting booking facts (unreadable amount, currency, date, direction, etc.) in Russian. A missing bankRef, clipped narrative or uncertain account ownership alone is not an issue.',
+        'For an actual account/card transfer, copy the opposite party name verbatim into transferParty: payee for a debit, payer for a credit. Use the beneficiary/payer column, never the account holder header as a substitute. Never include account or card numbers. For fees (including commission on a transfer), purchases, payroll, cash and other non-transfer rows set transferParty=null. Use category fees for commission rows even if their beneficiary matches the holder.',
+        'Use category transfer for explicit own-account movements or cash withdrawals/deposits. For a personal transfer with no explicit ownership use other; set ownershipUnclear=true if the opposite party is missing or might be the holder (including different scripts, name order or a missing patronymic). A clearly distinct third party is not uncertain just because the document lacks an own-account label. Do not infer a bank or destination account from language.',
+        'When the payment narrative is visibly cut off or incomplete, set descriptionIncomplete=true, preserve the readable fragment exactly in its original language without expanding it or adding an ellipsis, and use category other. A short but complete conventional description is not truncated. Do not add row or document warnings solely because of an incomplete description, missing reference or possible own transfer.',
         'Return Russian warnings about unreadable sections, ambiguous sign or dates, unexpected currencies, missing pages or incomplete extraction. Never invent rows.',
         'Expected destination currency for review: ' +
           currency +
@@ -229,6 +237,12 @@ function parseResult(output, fileHash) {
     fileHash,
     warnings: warnings.map((warning) => String(warning).slice(0, 300)),
     rows: rows.map((row) => ({
+      transferParty:
+        typeof row.transferParty === 'string'
+          ? row.transferParty.trim().slice(0, 180)
+          : '',
+      ownershipUnclear: row.ownershipUnclear === true,
+      descriptionIncomplete: row.descriptionIncomplete === true,
       bankRef:
         typeof row.bankRef === 'string' ? row.bankRef.trim().slice(0, 200) : '',
       issue: typeof row.issue === 'string' ? row.issue.slice(0, 300) : '',

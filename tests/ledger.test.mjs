@@ -223,3 +223,51 @@ test('Batch пересчитывает совпадения, применяет 
   assert.equal(state.transactions.length, 3);
   assert.equal(state.imports.at(-1).review.length, 1);
 });
+
+test('Имена владельца действуют только в своём профиле; комиссии и обрезанное назначение учитываются отдельно', async () => {
+  const { classifyStatementRows, applyBatch } =
+    await import('../public/ledger.mjs');
+  const s = newLedger(),
+    a = s.accounts[0];
+  s.ownerNames = ['Անի Կարենի Մանուկյան', 'ANI MANUKYAN'];
+  const base = {
+    date: '2026-12-01',
+    time: '',
+    amount: '-20',
+    currency: 'AMD',
+    category: 'other',
+    bankRef: '',
+    description: 'Անձնական փոխանցում',
+    issue: '',
+    ownershipUnclear: true,
+  };
+  const rows = [
+    { ...base, transferParty: ' ani   manukyan ' },
+    { ...base, transferParty: s.ownerNames[0] },
+    { ...base, transferParty: 'A. MANUKYAN' },
+    { ...base, category: 'fees', ownershipUnclear: false, transferParty: null },
+    {
+      ...base,
+      description: 'Փոխկպ. հաշվից վճ/Lin',
+      descriptionIncomplete: true,
+      transferParty: s.ownerNames[0],
+    },
+    { ...base, ownershipUnclear: false, transferParty: 'Other Person' },
+  ];
+  const classified = classifyStatementRows(s, rows);
+  assert.deepEqual(
+    classified.map((r) => r.category),
+    ['transfer', 'transfer', 'other', 'fees', 'other', 'other'],
+  );
+  assert.ok(classified[2].issue);
+  assert.ok(classifyStatementRows(newLedger(), rows)[0].issue);
+  assert.equal(classified[4].description, rows[4].description);
+  assert.ok(
+    classifyStatementRows(s, [{ ...rows[4], issue: 'Дата неразборчива' }])[0]
+      .issue,
+  );
+  applyBatch(s, a.id, { fileHash: 'sample', warnings: [], rows });
+  assert.equal(s.transactions.length, 5);
+  assert.equal(s.imports[0].review.length, 1);
+  assert.equal(s.transactions.filter((t) => t.descriptionIncomplete).length, 1);
+});
