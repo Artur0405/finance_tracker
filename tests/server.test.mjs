@@ -148,7 +148,11 @@ test('Batch использует запрос Standard и доставляет �
     bankRef: null,
     issue: null,
   };
+  const logs = t.mock.method(console, 'info', () => {});
+  const usage = { input_tokens: 427, output_tokens: 73 };
   const output = {
+    model: 'test-model',
+    usage,
     status: 'completed',
     output: [
       {
@@ -252,4 +256,38 @@ test('Batch использует запрос Standard и доставляет �
     (await request(server, '/api/batches', 'GET', '', h)).body,
     '[]',
   );
+  assert.deepEqual(
+    logs.mock.calls.map((c) => JSON.parse(c.arguments[0])),
+    ['standard', 'batch'].map((mode) => ({
+      event: 'openai_token_usage',
+      mode,
+      model: 'test-model',
+      ...usage,
+    })),
+  );
+});
+
+test('Незавершённый ответ учитывает сообщённые токены; отсутствие счётчиков не создаёт фиктивного расхода', async (t) => {
+  const logs = t.mock.method(console, 'info', () => {});
+  for (const usage of [null, { input_tokens: 52, output_tokens: 0 }]) {
+    const server = createLedgerServer({
+      auth,
+      apiKey: 'test',
+      model: 'test-model',
+      fetch: async () => Response.json({ status: 'incomplete', usage }),
+    });
+    assert.equal(
+      (await request(server, '/api/statement', 'POST', '%PDF-1', headers))
+        .status,
+      422,
+    );
+  }
+  assert.equal(logs.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(logs.mock.calls[0].arguments[0]), {
+    event: 'openai_token_usage',
+    mode: 'standard',
+    model: 'test-model',
+    input_tokens: 52,
+    output_tokens: 0,
+  });
 });

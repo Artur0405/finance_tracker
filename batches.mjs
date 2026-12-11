@@ -1,3 +1,4 @@
+import { logTokenUsage } from './token-usage.mjs';
 import { randomUUID } from 'node:crypto';
 
 const ttl = 7 * 86400_000;
@@ -108,10 +109,13 @@ export function createBatchQueue(db, config, parseResult) {
       for (const job of sql(
         "SELECT id,remote,hash FROM statement_jobs WHERE status='pending' ORDER BY updated",
       ).all()) {
+        let usage, model;
         try {
           const batch = await (
             await upstream('batches/' + encodeURIComponent(job.remote))
           ).json();
+          usage = batch.usage;
+          model = batch.model;
           if (
             ['failed', 'expired', 'cancelled'].includes(batch.status) ||
             (batch.status === 'completed' && !batch.output_file_id)
@@ -124,21 +128,26 @@ export function createBatchQueue(db, config, parseResult) {
           let parsed;
           try {
             const line = JSON.parse((await res.text()).trim());
-            if (line.custom_id !== job.id || line.response?.status_code !== 200)
-              throw Error();
+            if (line.custom_id !== job.id) throw Error();
+            usage ??= line.response?.body?.usage;
+            model ??= line.response?.body?.model;
+            if (line.response?.status_code !== 200) throw Error();
             parsed = parseResult(line.response.body, job.hash);
           } catch {
             throw problem(422, failed);
           }
-          sql(
-            "UPDATE statement_jobs SET result=?,status='ready',updated=? WHERE id=?",
+          const saved = sql(
+            "UPDATE statement_jobs SET result=?,status='ready',updated=? WHERE id=? AND status='pending'",
           ).run(JSON.stringify(parsed), Date.now(), job.id);
+          if (!saved.changes) continue;
         } catch (error) {
-          if (error.status === 422)
-            sql(
-              "UPDATE statement_jobs SET status='failed',updated=? WHERE id=?",
-            ).run(Date.now(), job.id);
+          if (error.status !== 422) continue;
+          const saved = sql(
+            "UPDATE statement_jobs SET status='failed',updated=? WHERE id=? AND status='pending'",
+          ).run(Date.now(), job.id);
+          if (!saved.changes) continue;
         }
+        logTokenUsage('batch', usage, model);
       }
     } finally {
       working = false;

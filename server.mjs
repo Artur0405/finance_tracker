@@ -1,3 +1,4 @@
+import { logTokenUsage } from './token-usage.mjs';
 import { createBatchQueue } from './batches.mjs';
 import { AuthError, createAuth, openStore } from './auth.mjs';
 import { createServer } from 'node:http';
@@ -199,6 +200,8 @@ async function analyze({ fileHash, body }, config) {
       'Ответ OpenAI не получен. Повторите попытку или разделите выписку.',
     );
   }
+  const output = await upstream.json().catch(() => null);
+  logTokenUsage('standard', output?.usage, output?.model ?? body.model);
   if (!upstream.ok) {
     if ([401, 403].includes(upstream.status))
       throw new RequestError(502, 'OpenAI отклонил ключ или доступ к модели.');
@@ -212,7 +215,7 @@ async function analyze({ fileHash, body }, config) {
       'OpenAI не обработал файл. Попробуйте другой файл или разделите выписку.',
     );
   }
-  return parseResult(await upstream.json(), fileHash);
+  return parseResult(output, fileHash);
 }
 
 function parseResult(output, fileHash) {
